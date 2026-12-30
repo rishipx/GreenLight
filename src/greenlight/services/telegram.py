@@ -1,92 +1,85 @@
-"""Telegram Bot API client: approval prompts, callback acknowledgements and message updates."""
+"""Telegram Bot API client."""
 
-import asyncio
 import html
 import logging
 
 import httpx
 
-from greenlight.core.config import settings
+from greenlight.config import settings
+from greenlight.db.models import Incident
 
-logger = logging.getLogger("greenlight.telegram")
+logger = logging.getLogger(__name__)
 
 
-async def _call(method: str, payload: dict) -> dict:
+def _call(method: str, payload: dict) -> None:
+    """No-op without a bot token. Errors never carry the URL, which contains the token."""
     if not settings.telegram_bot_token:
-        return {"ok": True, "mock": True}
+        return
     url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/{method}"
-    async with httpx.AsyncClient(timeout=8) as client:
-        response = await client.post(url, json=payload)
-        response.raise_for_status()
-        return response.json()
+    try:
+        response = httpx.post(url, json=payload, timeout=8)
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Telegram {method} failed: {type(exc).__name__}") from None
+    if response.is_error:
+        raise RuntimeError(f"Telegram {method} failed: HTTP {response.status_code}")
 
 
-def _message_text(incident) -> str:
-    if incident.remediation_key:
-        footer = (
-            f"<i>Human approval required. Token expires in {settings.approval_ttl_seconds}s. "
-            f"Mode: {html.escape(settings.remediation_mode)}</i>"
-        )
-    else:
-        footer = "<i>No automated remediation available. Manual investigation required.</i>"
+def _prompt(incident: Incident) -> str:
+    footer = (
+        f"Human approval required. Token expires in {settings.approval_ttl_seconds}s. Mode: {settings.remediation_mode}"
+        if incident.remediation_key
+        else "No automated remediation available. Manual investigation required."
+    )
     return (
         f"<b>GREENLIGHT INCIDENT [{incident.severity}]</b>\n\n"
         f"<b>Service:</b> <code>{html.escape(incident.service_name)}</code>\n"
         f"<b>Host:</b> <code>{html.escape(incident.host_ip)}</code>\n\n"
         f"<b>Root cause</b>\n{html.escape(incident.root_cause or 'Pending')}\n\n"
         f"<b>Proposed runbook</b>\n<code>{html.escape(incident.remediation_key or 'none')}</code>\n\n"
-        f"{footer}"
+        f"<i>{footer}</i>"
     )
 
 
-async def _dispatch_to(chat_id: int, incident, approval_token: str) -> dict:
-    buttons = [{"text": "Dismiss", "callback_data": f"dsm:{incident.id}:{approval_token}"}]
+def send_prompt(incident: Incident, token: str) -> None:
+    """Ask every admin; the first valid click wins. One failed delivery does not block the others."""
+    buttons = [{"text": "Dismiss", "callback_data": f"dsm:{incident.id}:{token}"}]
     if incident.remediation_key:
-        buttons.insert(0, {"text": "Approve & Queue", "callback_data": f"exec:{incident.id}:{approval_token}"})
-    return await _call(
-        "sendMessage",
-        {
-            "chat_id": chat_id,
-            "text": _message_text(incident),
-            "parse_mode": "HTML",
-            "reply_markup": {"inline_keyboard": [buttons]},
-        },
-    )
+        buttons.insert(0, {"text": "Approve & Queue", "callback_data": f"exec:{incident.id}:{token}"})
+    message = {"text": _prompt(incident), "parse_mode": "HTML", "reply_markup": {"inline_keyboard": [buttons]}}
+
+    for chat_id in sorted(settings.admin_ids):
+        try:
+            _call("sendMessage", {"chat_id": chat_id, **message})
+        except Exception:
+            logger.exception("Could not message admin %s about incident %s", chat_id, incident.id)
 
 
-async def _dispatch_safely(admin_id: int, incident, approval_token: str) -> dict | None:
+def ack(callback_id: str, text: str, alert: bool = False) -> None:
+    """Never raises: a Telegram outage must not turn a committed decision into a 500."""
     try:
-        return await _dispatch_to(admin_id, incident, approval_token)
+        _call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text, "show_alert": alert})
     except Exception:
-        logger.exception("telegram dispatch failed", extra={"admin_id": admin_id, "incident_id": incident.id})
-        return None
+        logger.exception("Could not answer the Telegram click")
 
 
-async def dispatch(incident, approval_token: str) -> list[dict]:
-    """Send the approval prompt to every configured admin concurrently; the first valid click wins.
-
-    A delivery failure for one admin is logged and does not prevent delivery to the others.
-    """
-    admins = sorted(settings.admin_ids) or [0]
-    results = await asyncio.gather(*(_dispatch_safely(admin_id, incident, approval_token) for admin_id in admins))
-    return [result for result in results if result is not None]
-
-
-async def ack(callback_id: str, text: str, alert: bool = False) -> dict:
-    return await _call(
-        "answerCallbackQuery",
-        {"callback_query_id": callback_id, "text": text, "show_alert": alert},
-    )
-
-
-async def finalize(chat_id: int, message_id: int, original_text: str, badge: str) -> dict:
-    return await _call(
-        "editMessageText",
-        {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": f"{original_text}\n\n<b>Status:</b> {badge}",
-            "parse_mode": "HTML",
-            "reply_markup": {"inline_keyboard": []},
-        },
-    )
+def finalize(message: dict, badge: str) -> None:
+    """Remove the buttons and append the outcome. Never raises."""
+    chat_id = message.get("chat", {}).get("id")
+    message_id = message.get("message_id")
+    if not (chat_id and message_id):
+        return
+    # Telegram hands back plain text, so it must be escaped again for HTML mode.
+    text = f"{html.escape(message.get('text', ''), quote=False)}\n\n<b>Status:</b> {badge}"
+    try:
+        _call(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "parse_mode": "HTML",
+                "reply_markup": {"inline_keyboard": []},
+            },
+        )
+    except Exception:
+        logger.exception("Could not update the Telegram message")

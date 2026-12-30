@@ -1,40 +1,61 @@
-"""Test environment. Runs before any test module imports ``greenlight``, so settings pick this up."""
-
 import os
 
-os.environ["DATABASE_URL"] = os.getenv("TEST_DATABASE_URL", "sqlite:///./test_greenlight.db")
-os.environ["TELEGRAM_ADMIN_IDS"] = "123456789"
-os.environ["REMEDIATION_MODE"] = "dry-run"
-os.environ["APPROVAL_TTL_SECONDS"] = "300"
-os.environ["APP_ENV"] = "development"
-os.environ["DEDUPE_WINDOW_SECONDS"] = "0"  # tests create many identical incidents; dedupe has its own tests
-os.environ["RATE_LIMIT_REQUESTS"] = "100000"  # one shared in-process limiter; rate limiting has its own tests
-os.environ.pop("TELEGRAM_WEBHOOK_SECRET", None)
+# Set before greenlight is imported, so the settings pick these up.
+os.environ.update(
+    DATABASE_URL="sqlite:///./test.db",
+    APP_ENV="development",
+    TELEGRAM_ADMIN_IDS="1",
+    TELEGRAM_BOT_TOKEN="",
+    TELEGRAM_WEBHOOK_SECRET="",
+    INGEST_API_KEY="",
+    LLM_API_KEY="",
+    REMEDIATION_MODE="dry-run",
+    DEDUPE_WINDOW_SECONDS="300",
+)
 
-import contextlib
+import pytest
+from fastapi.testclient import TestClient
 
-import pytest  # noqa: E402
+from greenlight.api import middleware
+from greenlight.db import Base, engine
+from greenlight.main import app
+from greenlight.schemas import TriageDiagnosis
+from greenlight.services import incidents, telegram
 
-from greenlight.db import Base, engine  # noqa: E402
-from tests.helpers import diagnosis  # noqa: E402
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _database():
-    Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
-    yield
-    engine.dispose()
-    if engine.url.get_backend_name() == "sqlite" and engine.url.database:
-        with contextlib.suppress(OSError):
-            os.remove(engine.url.database)
+ALERT = {"service_name": "payments", "host_ip": "10.0.0.1", "error_trace": "too many clients already connected"}
 
 
 @pytest.fixture(autouse=True)
-def stub_triage(monkeypatch):
-    """Deterministic triage for tests that need a valid recommendation (no network)."""
+def clean_state(monkeypatch):
+    """Empty database, fresh rate limit and a fake LLM for every test."""
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    middleware._hits.clear()
+    diagnosis = TriageDiagnosis(
+        root_cause="Connection pool exhausted",
+        severity="P0",
+        suggested_fix="Restart the worker",
+        remediation_key="payment_gateway_restart",
+        confidence_score=0.9,
+    )
+    monkeypatch.setattr(incidents, "analyze", lambda report: diagnosis)
 
-    async def fake(service_name, host_ip, error_trace, source_severity=None):
-        return diagnosis("payment_gateway_restart")
 
-    monkeypatch.setattr("greenlight.services.incidents.analyze", fake)
+@pytest.fixture
+def client():
+    return TestClient(app)
+
+
+@pytest.fixture
+def prompt(client, monkeypatch):
+    """Send one alert and capture the incident id and token Telegram would receive."""
+    sent = {}
+    monkeypatch.setattr(telegram, "send_prompt", lambda incident, token: sent.update(id=incident.id, token=token))
+    client.post("/api/v1/incidents/ingest", json=ALERT)
+    return sent
+
+
+def click(client, prompt, action="exec", user=1):
+    data = f"{action}:{prompt['id']}:{prompt['token']}"
+    update = {"callback_query": {"id": "c1", "from": {"id": user}, "data": data}}
+    return client.post("/api/v1/webhooks/telegram", json=update).json()
