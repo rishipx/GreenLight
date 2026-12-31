@@ -1,4 +1,4 @@
-"""ORM models. Keep in sync with ``database/schema.sql``."""
+"""Database tables."""
 
 import uuid
 from datetime import UTC, datetime
@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from greenlight.db.base import Base
+from greenlight.db import Base
 
 
 def now_utc() -> datetime:
@@ -39,6 +39,7 @@ class Incident(Base):
     remediation_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     confidence_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="PENDING")
+    dedupe_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
     execution_result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     approval_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     approval_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -31,12 +31,11 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "pytest==9.2.0",
-  "pytest-cov==7.1.0",
   "ruff==0.17.6",
 ]
 
 [project.scripts]
-greenlight-worker = "greenlight.worker.__main__:main"
+greenlight-worker = "greenlight.worker:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -51,12 +50,11 @@ testpaths = ["tests"]
 [tool.ruff]
 target-version = "py311"
 line-length = 120
-src = ["src", "tests"]
+src = ["src", "."]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]
 ignore = ["B008"]  # FastAPI's Depends() in argument defaults is idiomatic
 
 [tool.ruff.lint.per-file-ignores]
-"src/greenlight/core/privacy.py" = ["E501"]  # long regular expressions
 "tests/**" = ["E501", "E402"]
